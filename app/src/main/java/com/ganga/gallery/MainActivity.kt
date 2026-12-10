@@ -167,6 +167,18 @@ class MainActivity : FragmentActivity() {
     private fun handle(i: Intent?) {
         i ?: return
         i.getLongExtra(EXTRA_ID, -1).takeIf { it >= 0 }?.let { vm.pendingOpen = it; return }
+        // another app wants a photo or video back (attachments, profile pictures…)
+        if (i.action == Intent.ACTION_GET_CONTENT || i.action == Intent.ACTION_PICK) {
+            val type = (i.type ?: i.resolveType(this) ?: "").lowercase()
+            val src = when {
+                "image" in type && "video" !in type -> Source.Images
+                "video" in type && "image" !in type -> Source.Videos
+                else -> Source.All
+            }
+            vm.externalPick = ExternalPick(src, i.getBooleanExtra(Intent.EXTRA_ALLOW_MULTIPLE, false))
+            setResult(RESULT_CANCELED)
+            return
+        }
         val uri = i.data ?: return
         if (i.action != Intent.ACTION_VIEW && i.action != MediaStore.ACTION_REVIEW) return
         vm.openedFromOtherApp = true
@@ -255,6 +267,23 @@ fun App(vm: GalleryViewModel) {
 
     if (vm.appLock && !vm.appUnlocked) {
         LockGate(vm, PinKind.APP, "Gallery is locked") { vm.appUnlocked = true }
+        return
+    }
+
+    // picking for another app: just the grid; a choice goes straight back to that app
+    vm.pickedResult?.let { chosen ->
+        LaunchedEffect(chosen) {
+            val activity = ctx as Activity
+            val data = Intent().setData(chosen.first().uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            if (chosen.size > 1) data.clipData = android.content.ClipData.newRawUri(null, chosen.first().uri).apply {
+                chosen.drop(1).forEach { addItem(android.content.ClipData.Item(it.uri)) }
+            }
+            activity.setResult(Activity.RESULT_OK, data)
+            activity.finish()
+        }
+    }
+    vm.externalPick?.let { p ->
+        MediaGrid(vm, p.source, ask, onBack = { (ctx as Activity).finish() }, choose = p)
         return
     }
 

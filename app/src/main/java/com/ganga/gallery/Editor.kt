@@ -63,6 +63,9 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import kotlinx.coroutines.delay
+import androidx.compose.ui.draw.alpha
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -99,7 +102,7 @@ enum class Filter(val label: String) {
 }
 
 /** Builds one 4x5 colour matrix from a filter plus the four adjustment sliders (each -1..1). */
-fun colorMatrix(filter: Filter, brightness: Float, contrast: Float, saturation: Float, warmth: Float, tint: Float = 0f): FloatArray {
+fun colorMatrix(filter: Filter, brightness: Float, contrast: Float, saturation: Float, warmth: Float, tint: Float = 0f, strength: Float = 1f): FloatArray {
     fun scale(c: Float, offset: Float) = android.graphics.ColorMatrix(
         floatArrayOf(c, 0f, 0f, 0f, offset, 0f, c, 0f, 0f, offset, 0f, 0f, c, 0f, offset, 0f, 0f, 0f, 1f, 0f),
     )
@@ -119,6 +122,10 @@ fun colorMatrix(filter: Filter, brightness: Float, contrast: Float, saturation: 
         Filter.MONO -> m.postConcat(sat(0f))
         Filter.NOIR -> { m.postConcat(sat(0f)); m.postConcat(scale(1.35f, -45f)) }
         Filter.SEPIA -> { m.postConcat(sat(0f)); m.postConcat(tint(1.07f, 0.74f, 0.43f)) }
+    }
+    if (strength < 1f) {
+        val id = android.graphics.ColorMatrix().array
+        m.set(FloatArray(20) { i -> id[i] + (m.array[i] - id[i]) * strength })
     }
     m.postConcat(sat(1f + saturation))
     val c = 1f + contrast * 0.6f
@@ -178,7 +185,10 @@ enum class MarkKind { PEN, PIXELATE, BLUR, TEXT }
  * One stroke or text label. [points] are fractions of the turned/straightened photo (x of width, y of height),
  * [width] a fraction of its width (stroke width, or text size), so the same marks fit the preview and the full-size save.
  */
-data class Mark(val kind: MarkKind, val points: List<Offset>, val color: Int, val width: Float, val text: String = "", val erase: Boolean = false) {
+data class Mark(
+    val kind: MarkKind, val points: List<Offset>, val color: Int, val width: Float, val text: String = "", val erase: Boolean = false,
+    val style: Int = 0, // text: 0 plain (shadowed), 1 on a filled box, 2 in an outlined box
+) {
     val isEffect get() = kind == MarkKind.PIXELATE || kind == MarkKind.BLUR
 }
 
@@ -216,9 +226,21 @@ private fun drawMarkLayer(c: android.graphics.Canvas, w: Int, h: Int, marks: Lis
     for (mk in marks) {
         if (mk.isEffect != effects || mk.points.isEmpty()) continue
         if (mk.kind == MarkKind.TEXT) {
-            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                this.color = mk.color; textSize = mk.width * w; typeface = android.graphics.Typeface.DEFAULT_BOLD
-                textAlign = Paint.Align.CENTER; setShadowLayer(textSize * .08f, 0f, textSize * .04f, 0x99000000.toInt())
+            val p = textPaint(mk, w)
+            val box = textBox(mk, w, h); val r = p.textSize * .3f
+            when (mk.style) {
+                1 -> {
+                    c.drawRoundRect(box, r, r, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = mk.color })
+                    // readable on its own box: dark text on light colours, white on dark ones
+                    p.color = if (android.graphics.Color.luminance(mk.color) > .6f) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                }
+                2 -> {
+                    c.drawRoundRect(box, r, r, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        this.color = mk.color; style = Paint.Style.STROKE; strokeWidth = p.textSize * .08f
+                    })
+                    p.color = mk.color; p.setShadowLayer(p.textSize * .06f, 0f, p.textSize * .03f, 0x99000000.toInt())
+                }
+                else -> { p.color = mk.color; p.setShadowLayer(p.textSize * .08f, 0f, p.textSize * .04f, 0x99000000.toInt()) }
             }
             c.drawText(mk.text, mk.points[0].x * w, mk.points[0].y * h, p)
             continue
@@ -276,7 +298,10 @@ private enum class Adj(val label: String, val icon: ImageVector) {
     TINT("Tint", Icons.Outlined.Colorize), VIGNETTE("Vignette", Icons.Outlined.Vignette),
 }
 private val RATIOS = listOf<Pair<String, Float?>>("Free" to null, "Original" to -1f, "1:1" to 1f, "4:3" to 4f / 3f, "3:4" to 3f / 4f, "16:9" to 16f / 9f, "9:16" to 9f / 16f)
-private val PEN_COLORS = listOf(0xFFFFFFFF, 0xFF111111, 0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFFFF2D92).map { it.toInt() }
+internal val PEN_COLORS = listOf(
+    0xFFFFFFFF, 0xFF111111, 0xFF8E8E93, 0xFFFF3B30, 0xFFFF9500, 0xFFFFCC00, 0xFF34C759,
+    0xFF00C7BE, 0xFF32ADE6, 0xFF0A84FF, 0xFF5E5CE6, 0xFFAF52DE, 0xFFFF2D92, 0xFFA2845E,
+).map { it.toInt() }
 /** Brush sizes as a fraction of the image width. */
 /** Brush / text sizes, as fractions of the photo's width, picked freely on a slider. */
 private val PEN_RANGE = 0.004f..0.08f
@@ -320,24 +345,34 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
     var adj by remember { mutableStateOf(Adj.BRIGHTNESS) }
     val values = remember { mutableStateMapOf<Adj, Float>().apply { Adj.entries.forEach { put(it, 0f) } } }
     var filter by remember { mutableStateOf(Filter.NONE) }
+    var filterStrength by remember { mutableFloatStateOf(1f) }
+    var original by remember { mutableStateOf(false) } // holding Compare: show the photo as it was
     val marks = remember { mutableStateListOf<Mark>() }
     var penColor by remember { mutableIntStateOf(PEN_COLORS[2]) }
     var penSize by remember { mutableFloatStateOf(0.02f) }
     var effectSize by remember { mutableFloatStateOf(0.08f) }
     var textSize by remember { mutableFloatStateOf(0.08f) }
     var erasing by remember { mutableStateOf(false) } // brush or eraser, for markup / pixelate / blur
-    var textAt by remember { mutableStateOf<Offset?>(null) } // where a tap asked for new text
+    var textAt by remember { mutableStateOf<Offset?>(null) } // where the text being typed sits
     var draft by remember { mutableStateOf("") } // text being typed, shown live on the photo
+    var textStyle by remember { mutableIntStateOf(0) }
+    var editing by remember { mutableStateOf<Int?>(null) } // index of an existing text being changed, else new text
     fun commitText() {
         val at = textAt
-        if (at != null && draft.isNotBlank()) marks.add(Mark(MarkKind.TEXT, listOf(at), penColor, textSize, draft.trim()))
-        textAt = null; draft = ""
+        val mk = if (at != null && draft.isNotBlank()) Mark(MarkKind.TEXT, listOf(at), penColor, textSize, draft.trim(), style = textStyle) else null
+        val e = editing
+        if (e != null && e < marks.size) { if (mk != null) marks[e] = mk else marks.removeAt(e) } else if (mk != null) marks.add(mk)
+        textAt = null; draft = ""; editing = null
+    }
+    fun deleteText() {
+        editing?.takeIf { it < marks.size }?.let { marks.removeAt(it) }
+        textAt = null; draft = ""; editing = null
     }
     var saving by remember { mutableStateOf(false) }
     var saveMenu by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
 
-    val matrix = colorMatrix(filter, values[Adj.BRIGHTNESS]!!, values[Adj.CONTRAST]!!, values[Adj.SATURATION]!!, values[Adj.WARMTH]!!, values[Adj.TINT]!!)
+    val matrix = colorMatrix(filter, values[Adj.BRIGHTNESS]!!, values[Adj.CONTRAST]!!, values[Adj.SATURATION]!!, values[Adj.WARMTH]!!, values[Adj.TINT]!!, filterStrength)
     val composeFilter = ColorFilter.colorMatrix(androidx.compose.ui.graphics.ColorMatrix(matrix))
     val full = shown?.let { Rect(0f, 0f, it.width.toFloat(), it.height.toFloat()) }
     val changed = turns % 4 != 0 || flipH || flipV || angle != 0f || filter != Filter.NONE || values.values.any { it != 0f } ||
@@ -346,13 +381,13 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
     // Cancel inside a tool puts everything back the way it was when the tool opened
     var snapshot by remember { mutableStateOf<(() -> Unit)?>(null) }
     fun open(t: Tool) {
-        val s = listOf(turns, flipH, flipV, angle, crop, ratio, filter, values.toMap(), marks.toList())
+        val s = listOf(turns, flipH, flipV, angle, crop, ratio, filter, values.toMap(), marks.toList(), filterStrength)
         snapshot = {
             turns = s[0] as Int; flipH = s[1] as Boolean; flipV = s[2] as Boolean; angle = s[3] as Float
             ratio = s[5] as Float?; filter = s[6] as Filter
             @Suppress("UNCHECKED_CAST") values.putAll(s[7] as Map<Adj, Float>)
             marks.clear(); @Suppress("UNCHECKED_CAST") marks.addAll(s[8] as List<Mark>)
-            crop = s[4] as Rect
+            crop = s[4] as Rect; filterStrength = s[9] as Float
         }
         tool = t; erasing = false
     }
@@ -422,6 +457,12 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
         if (tool == null) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Pill("Cancel", Color(0xFF2C2C2E), Color.White) { if (changed) confirmExit = true else onBack() }
             Spacer(Modifier.weight(1f))
+            if (changed) Box(
+                Modifier.size(44.dp).clip(CircleShape).background(if (original) Accent else Color(0xFF2C2C2E))
+                    .pointerInput(Unit) { detectTapGestures(onPress = { original = true; tryAwaitRelease(); original = false }) },
+                Alignment.Center,
+            ) { Icon(Icons.Outlined.Compare, "Hold to see the original", Modifier.size(22.dp), tint = Color.White) }
+            Spacer(Modifier.weight(1f))
             Box {
                 Pill(if (saving) "Saving…" else "Save", if (changed) Accent else Accent.copy(alpha = .35f), MaterialTheme.colorScheme.onPrimary, enabled = changed && !saving && shown != null) {
                     if (vm.canReplace(m)) saveMenu = true else save(replace = false)
@@ -439,24 +480,54 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
                 val img = remember(s) { s.asImageBitmap() }
                 // tiny copies that become the pixelate / blur brushes
                 val fx = remember(s) { effectSources(s) }
-                val pending = textAt?.takeIf { draft.isNotBlank() }?.let { Mark(MarkKind.TEXT, listOf(it), penColor, textSize, draft) }
+                // the text being typed is drawn in place of the one being edited (or added at the end)
+                val pending = textAt?.takeIf { draft.isNotBlank() }?.let { Mark(MarkKind.TEXT, listOf(it), penColor, textSize, draft, style = textStyle) }
+                val e = editing?.takeIf { it < marks.size }
+                val shownMarks = when {
+                    pending == null -> marks
+                    e != null -> marks.toMutableList().also { it[e] = pending }
+                    else -> marks + pending
+                }
+                val pendingIndex = e ?: marks.size
+                val orig = original && tool == null
                 CropView(
-                    img, crop, ratio, interactive = tool == Tool.CROP, filter = composeFilter,
-                    marks = if (pending != null) marks + pending else marks, fx = fx, color = matrix,
-                    vignette = values[Adj.VIGNETTE]!!, brush = brush, angle = angle,
-                    // a new tap while typing places the text being typed there
-                    onMark = { mk -> if (mk.kind == MarkKind.TEXT) { if (draft.isNotBlank()) commitText(); textAt = mk.points.first() } else marks.add(mk) },
+                    img, crop, ratio, interactive = tool == Tool.CROP,
+                    filter = if (orig) ColorFilter.colorMatrix(androidx.compose.ui.graphics.ColorMatrix()) else composeFilter,
+                    marks = if (orig) emptyList() else shownMarks, fx = fx, color = if (orig) null else matrix,
+                    vignette = if (orig) 0f else values[Adj.VIGNETTE]!!, brush = brush, angle = angle,
+                    selected = if (tool == Tool.TEXT && textAt != null) pendingIndex else -1,
+                    onMark = { mk ->
+                        if (mk.kind == MarkKind.TEXT) { if (draft.isNotBlank()) commitText(); editing = null; textAt = mk.points.first() }
+                        else marks.add(mk)
+                    },
+                    // drag a text to move it
+                    onMoveText = { i, pos -> if (i == pendingIndex && textAt != null) textAt = pos else if (i < marks.size) marks[i] = marks[i].copy(points = listOf(pos)) },
+                    // tap a text to change it: its words, colour, size and style come back into the controls
+                    onPickText = { i ->
+                        if (i != pendingIndex && i < marks.size) {
+                            if (draft.isNotBlank()) commitText()
+                            val mk = marks[i]
+                            editing = i; textAt = mk.points.first(); draft = mk.text
+                            penColor = mk.color; textSize = mk.width; textStyle = mk.style
+                        }
+                    },
                 ) { crop = it }
             }
         }
         val t = tool
         if (t == null) {
             // main screen: round tool buttons, like the phone's own editor
-            LazyRow(
-                Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 20.dp),
-                contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                items(Tool.entries) { tl -> RoundTool(tl.icon, tl.label, false) { open(tl) } }
+            fun used(tl: Tool) = when (tl) {
+                Tool.CROP -> turns % 4 != 0 || flipH || flipV || angle != 0f || (full != null && crop != full)
+                Tool.ADJUST -> values.values.any { it != 0f }
+                Tool.FILTERS -> filter != Filter.NONE
+                Tool.MARKUP -> marks.any { it.kind == MarkKind.PEN }
+                Tool.TEXT -> marks.any { it.kind == MarkKind.TEXT }
+                Tool.PIXELATE -> marks.any { it.kind == MarkKind.PIXELATE }
+                Tool.BLUR -> marks.any { it.kind == MarkKind.BLUR }
+            }
+            Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 10.dp, bottom = 18.dp)) {
+                Tool.entries.forEach { tl -> ToolButton(tl.icon, tl.label, used(tl), Modifier.weight(1f)) { open(tl) } }
             }
         } else {
             Column(Modifier.fillMaxWidth().background(Color.Black).padding(top = 8.dp)) {
@@ -466,6 +537,10 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
                             BarAction(Icons.AutoMirrored.Outlined.RotateLeft, "Rotate", Color.White) { reshape { turns = (turns + 3) % 4 } }
                             BarAction(Icons.Outlined.Flip, "Mirror", Color.White) { reshape { flipH = !flipH } }
                             BarAction(Icons.Outlined.SwapVert, "Flip", Color.White) { reshape { flipV = !flipV } }
+                            BarAction(Icons.Outlined.RestartAlt, "Reset", Color.White) {
+                                reshape { turns = 0; flipH = false; flipV = false; angle = 0f }
+                                ratio = null; base?.let { crop = Rect(0f, 0f, it.width.toFloat(), it.height.toFloat()) }
+                            }
                         }
                         LazyRow(Modifier.padding(top = 8.dp), contentPadding = PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(RATIOS) { (label, r) -> EditorChip(label, ratio == r) { applyRatio(r) } }
@@ -480,11 +555,17 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
                             items(Adj.entries) { a -> RoundTool(a.icon, a.label, adj == a, dot = values[a] != 0f) { adj = a } }
                         }
                     }
-                    Tool.FILTERS -> LazyRow(
+                    Tool.FILTERS -> Column {
+                    Box(Modifier.alpha(if (filter == Filter.NONE) .35f else 1f)) {
+                        SliderRow("Strength", if (filter == Filter.NONE) "–" else "${(filterStrength * 100).roundToInt()}", filterStrength, 0f..1f) {
+                            if (filter != Filter.NONE) filterStrength = it
+                        }
+                    }
+                    LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         items(Filter.entries) { f ->
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clickable { filter = f }) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { if (f != filter) { filter = f; filterStrength = 1f } }) {
                                 val sel = f == filter
                                 thumb?.let {
                                     Image(
@@ -499,13 +580,25 @@ fun Editor(vm: GalleryViewModel, m: Media, ask: Ask, onBack: () -> Unit) {
                             }
                         }
                     }
+                    }
                     Tool.MARKUP, Tool.TEXT -> {
                         if (!erasing) Swatches(penColor) { penColor = it }
-                        if (t == Tool.TEXT) BrushRow(textSize, TEXT_RANGE, { textSize = it }, marks, eraser = null)
-                        else BrushRow(penSize, PEN_RANGE, { penSize = it }, marks, eraser = erasing) { erasing = it }
-                        if (t == Tool.TEXT && textAt != null) TextEntry(draft, { draft = it }, onAdd = { commitText() }, onDiscard = { textAt = null; draft = "" })
+                        if (t == Tool.TEXT) {
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("Plain", "Box", "Outline").forEachIndexed { i, l -> EditorChip(l, textStyle == i) { textStyle = i } }
+                            }
+                            BrushRow(textSize, TEXT_RANGE, { textSize = it }, marks, eraser = null)
+                        } else BrushRow(penSize, PEN_RANGE, { penSize = it }, marks, eraser = erasing) { erasing = it }
+                        if (t == Tool.TEXT && textAt != null) TextEntry(
+                            draft, { draft = it }, editing = editing != null,
+                            onAdd = { commitText() }, onDiscard = { textAt = null; draft = ""; editing = null }, onDelete = { deleteText() },
+                        )
                         else Hint(
-                            when { t == Tool.TEXT -> "Tap the photo where the text should go"; erasing -> "Rub over a drawing to erase it"; else -> "Draw on the photo with your finger" },
+                            when {
+                                t == Tool.TEXT -> "Tap to add text · drag text to move it · tap it to change it"
+                                erasing -> "Rub over a drawing to erase it"
+                                else -> "Draw on the photo with your finger"
+                            },
                         )
                     }
                     Tool.PIXELATE, Tool.BLUR -> {
@@ -549,6 +642,21 @@ private fun RoundTool(icon: ImageVector, label: String, selected: Boolean, dot: 
             if (dot) Box(Modifier.align(Alignment.TopEnd).padding(8.dp).size(6.dp).background(Accent, CircleShape))
         }
         Text(label, color = if (selected) Accent else Color.White, fontSize = 13.sp, maxLines = 1, modifier = Modifier.padding(top = 6.dp))
+    }
+}
+
+/** Main-screen tool: icon over its name, all seven share the width; a dot marks a tool already used. */
+@Composable
+private fun ToolButton(icon: ImageVector, label: String, used: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Column(
+        modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box(Modifier.size(46.dp).clip(CircleShape).background(Color(0xFF1F1F21)), Alignment.Center) {
+            Icon(icon, null, Modifier.size(23.dp), tint = Color.White)
+            if (used) Box(Modifier.align(Alignment.TopEnd).padding(6.dp).size(7.dp).background(Accent, CircleShape))
+        }
+        Text(label, color = Color.White.copy(.9f), fontSize = 11.5.sp, maxLines = 1, modifier = Modifier.padding(top = 6.dp))
     }
 }
 
@@ -688,9 +796,13 @@ fun WallpaperCrop(vm: GalleryViewModel, m: Media, which: Int, onBack: () -> Unit
 internal fun CropView(
     img: ImageBitmap, crop: Rect, ratio: Float?, interactive: Boolean, filter: ColorFilter,
     marks: List<Mark> = emptyList(), fx: EffectSources? = null, color: FloatArray? = null, vignette: Float = 0f,
-    brush: Mark? = null, angle: Float = 0f, onMark: (Mark) -> Unit = {}, onCrop: (Rect) -> Unit,
+    brush: Mark? = null, angle: Float = 0f, selected: Int = -1, onMark: (Mark) -> Unit = {},
+    onMoveText: (Int, Offset) -> Unit = { _, _ -> }, onPickText: (Int) -> Unit = {}, onCrop: (Rect) -> Unit,
 ) {
     val live = remember { mutableStateListOf<Offset>() } // stroke being drawn right now
+    val curMarks by rememberUpdatedState(marks)
+    val move by rememberUpdatedState(onMoveText)
+    val pickText by rememberUpdatedState(onPickText)
     val curBrush by rememberUpdatedState(brush)
     var box by remember { mutableStateOf(IntSize.Zero) }
     val touch = with(LocalDensity.current) { 36.dp.toPx() }
@@ -777,7 +889,30 @@ internal fun CropView(
                         val (sc, x0, y0) = xf.let { Triple(it[0], it[1], it[2]) }
                         return Offset((((p.x - x0) / sc) / img.width).coerceIn(0f, 1f), (((p.y - y0) / sc) / img.height).coerceIn(0f, 1f))
                     }
-                    if (brush.kind == MarkKind.TEXT) detectTapGestures { p -> curBrush?.let { onMark(it.copy(points = listOf(toImg(p)))) } }
+                    if (brush.kind == MarkKind.TEXT) awaitEachGesture {
+                        // touch on a text: drag moves it, a tap picks it for editing; elsewhere a tap adds new text
+                        val down = awaitFirstDown()
+                        val (sc, x0, y0) = xf.let { Triple(it[0], it[1], it[2]) }
+                        val px = (down.position.x - x0) / sc; val py = (down.position.y - y0) / sc
+                        val slop = 12.dp.toPx() / sc
+                        val hit = curMarks.indexOfLast {
+                            it.kind == MarkKind.TEXT && it.points.isNotEmpty() &&
+                                textBox(it, img.width, img.height).apply { inset(-slop, -slop) }.contains(px, py)
+                        }
+                        val start = curMarks.getOrNull(hit)?.points?.first()
+                        var dragged = false
+                        while (true) {
+                            val e = awaitPointerEvent()
+                            val ch = e.changes.firstOrNull { it.id == down.id } ?: break
+                            if (start != null && (dragged || (ch.position - down.position).getDistance() > viewConfiguration.touchSlop)) {
+                                dragged = true; ch.consume()
+                                val d = ch.position - down.position
+                                move(hit, Offset((start.x + d.x / sc / img.width).coerceIn(0f, 1f), (start.y + d.y / sc / img.height).coerceIn(0f, 1f)))
+                            }
+                            if (!ch.pressed) break
+                        }
+                        if (!dragged) { if (hit >= 0) pickText(hit) else curBrush?.let { onMark(it.copy(points = listOf(toImg(down.position)))) } }
+                    }
                     else detectDragGestures(
                         onDragStart = { p -> live.clear(); live.add(toImg(p)) },
                         onDrag = { ch, _ -> ch.consume(); live.add(toImg(ch.position)) },
@@ -810,6 +945,15 @@ internal fun CropView(
                 n.save(); n.translate(ox, oy); n.scale(scale, scale)
                 drawMarks(n, img.width, img.height, all, effects = true, fx = fx, color = color)
                 drawMarks(n, img.width, img.height, all, effects = false, fx = null)
+                // dashed frame round the text being typed / edited, so it reads as a text box you can move
+                marks.getOrNull(selected)?.takeIf { it.kind == MarkKind.TEXT && it.points.isNotEmpty() }?.let { mk ->
+                    val box = textBox(mk, img.width, img.height); val dp = density / scale
+                    box.inset(-4 * dp, -4 * dp)
+                    n.drawRoundRect(box, 6 * dp, 6 * dp, android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        style = android.graphics.Paint.Style.STROKE; strokeWidth = 1.5f * dp; this.color = android.graphics.Color.WHITE
+                        pathEffect = android.graphics.DashPathEffect(floatArrayOf(6 * dp, 4 * dp), 0f)
+                    })
+                }
                 n.restore()
                 drawVignette(n, android.graphics.RectF(r.left, r.top, r.right, r.bottom), vignette)
             }
@@ -881,7 +1025,7 @@ private fun AngleDial(angle: Float, onChange: (Float) -> Unit) {
 
 /** Inline text box shown while adding text: what's typed appears on the photo straight away. */
 @Composable
-private fun TextEntry(text: String, onText: (String) -> Unit, onAdd: () -> Unit, onDiscard: () -> Unit) {
+private fun TextEntry(text: String, onText: (String) -> Unit, editing: Boolean, onAdd: () -> Unit, onDiscard: () -> Unit, onDelete: () -> Unit) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -893,8 +1037,9 @@ private fun TextEntry(text: String, onText: (String) -> Unit, onAdd: () -> Unit,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { onAdd() }),
             decorationBox = { inner -> Box { if (text.isEmpty()) Text("Type your text", color = Color.White.copy(.45f), fontSize = 16.sp); inner() } },
         )
-        Spacer(Modifier.width(8.dp))
-        Pill("Add", Accent, MaterialTheme.colorScheme.onPrimary, enabled = text.isNotBlank(), onClick = onAdd)
+        if (editing) IconButton(onDelete) { Icon(Icons.Outlined.Delete, "Delete this text", tint = Color.White) }
+        else Spacer(Modifier.width(8.dp))
+        Pill(if (editing) "Done" else "Add", Accent, MaterialTheme.colorScheme.onPrimary, enabled = text.isNotBlank(), onClick = onAdd)
     }
 }
 
@@ -925,4 +1070,17 @@ private fun BrushRow(
         AppSlider(size, onSize, Modifier.weight(1f), range = range, label = "Size", color = Accent, track = Color.White.copy(.25f))
         UndoButton(marks)
     }
+}
+
+private fun textPaint(mk: Mark, w: Int) = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    textSize = mk.width * w; typeface = android.graphics.Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER
+}
+
+/** The box a text mark takes up (its background / outline, and where a touch picks it), in pixels of a [w]x[h] photo. */
+fun textBox(mk: Mark, w: Int, h: Int): android.graphics.RectF {
+    val p = textPaint(mk, w)
+    val half = p.measureText(mk.text) / 2; val fm = p.fontMetrics
+    val cx = mk.points[0].x * w; val base = mk.points[0].y * h
+    val padX = p.textSize * .35f; val padY = p.textSize * .2f
+    return android.graphics.RectF(cx - half - padX, base + fm.ascent - padY, cx + half + padX, base + fm.descent + padY)
 }

@@ -96,7 +96,6 @@ private enum class VTool(val label: String, val icon: ImageVector) {
 
 /** Editor accent: the colour picked in Settings → Theme. */
 private val VAccent: Color @Composable get() = MaterialTheme.colorScheme.primary
-private val TEXT_COLORS = listOf(0xFFFFFFFF, 0xFF111111, 0xFFFFCC00, 0xFFFF3B30, 0xFF34C759, 0xFF0A84FF).map { it.toInt() }
 
 /** Output shapes. null ratio = keep the video's own shape. */
 internal enum class VCanvas(val label: String, val ratio: Float?) {
@@ -118,6 +117,7 @@ internal data class VEdit(
     val turns: Int = 0, val flip: Boolean = false,
     // text laid over the whole video; [textPos] 0 = top .. 1 = bottom, [textSize] a fraction of the frame height
     val text: String = "", val textColor: Int = 0xFFFFFFFF.toInt(), val textPos: Float = 0.85f, val textSize: Float = 0.06f,
+    val textBox: Boolean = false, // text on a filled box in its colour
     // background music from the phone, looped under the video
     val music: android.net.Uri? = null, val musicName: String = "", val musicVolume: Float = 1f, val originalSound: Boolean = true,
 )
@@ -191,11 +191,13 @@ private fun videoEffects(e: VEdit, aspect: Float, color: LiveColor? = null, prev
 
 @UnstableApi
 private fun textOverlay(e: VEdit, frameH: Int): Effect {
-    val span = android.text.SpannableString(e.text)
+    val span = android.text.SpannableString(if (e.textBox) "\u00A0${e.text}\u00A0" else e.text) // a little room inside the box
     val all = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-    span.setSpan(android.text.style.ForegroundColorSpan(e.textColor), 0, e.text.length, all)
-    span.setSpan(android.text.style.AbsoluteSizeSpan((e.textSize * frameH).toInt().coerceAtLeast(12)), 0, e.text.length, all)
-    span.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, e.text.length, all)
+    val fg = if (e.textBox) (if (android.graphics.Color.luminance(e.textColor) > .6f) android.graphics.Color.BLACK else android.graphics.Color.WHITE) else e.textColor
+    span.setSpan(android.text.style.ForegroundColorSpan(fg), 0, span.length, all)
+    if (e.textBox) span.setSpan(android.text.style.BackgroundColorSpan(e.textColor), 0, span.length, all)
+    span.setSpan(android.text.style.AbsoluteSizeSpan((e.textSize * frameH).toInt().coerceAtLeast(12)), 0, span.length, all)
+    span.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, span.length, all)
     // anchor: -1 bottom .. 1 top of the frame
     val y = (1f - e.textPos * 2f).coerceIn(-0.85f, 0.85f)
     return androidx.media3.effect.OverlayEffect(
@@ -295,8 +297,13 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                     }
                     val n = 10
                     // thumbnails appear one by one as they decode
+                    val dw = if (rot % 180 == 0) w else h; val dh = if (rot % 180 == 0) h else w
+                    val k = 160f / maxOf(dw, dh)
                     for (i in 0 until n) {
-                        val f = r.getScaledFrameAtTime(d * 1000L * i / n, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 160) ?: continue
+                        val f = r.getScaledFrameAtTime(
+                            d * 1000L * i / n, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            (dw * k).toInt().coerceAtLeast(1), (dh * k).toInt().coerceAtLeast(1),
+                        ) ?: continue
                         val img = f.asImageBitmap()
                         withContext(Dispatchers.Main) { thumbs = thumbs + img }
                     }
@@ -313,7 +320,7 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
     // only shape/speed changes rebuild the player; colour and volume are applied live below (rebuilding is what lagged)
     val previewKey = VEdit(
         crop = e.crop, canvas = e.canvas, blurBg = e.blurBg, speed = e.speed, turns = e.turns, flip = e.flip,
-        text = e.text, textColor = e.textColor, textPos = e.textPos, textSize = e.textSize,
+        text = e.text, textColor = e.textColor, textPos = e.textPos, textSize = e.textSize, textBox = e.textBox,
     )
     var first by remember { mutableStateOf(true) }
     LaunchedEffect(previewKey, aspect, duration, previewH, vidH) {
@@ -420,7 +427,10 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                 MediaMetadataRetriever().use { r ->
                     r.setDataSource(ctx, m.uri)
                     if (full) r.getFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST)
-                    else r.getScaledFrameAtTime(at * 1000, MediaMetadataRetriever.OPTION_CLOSEST, 1280, 1280)
+                    else r.getScaledFrameAtTime(
+                        at * 1000, MediaMetadataRetriever.OPTION_CLOSEST,
+                        if (aspect >= 1f) 1280 else (1280 * aspect).toInt(), if (aspect >= 1f) (1280 / aspect).toInt() else 1280,
+                    )
                 }
             }.getOrNull()
         })
@@ -503,7 +513,7 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
         }
         Column(Modifier.fillMaxWidth().background(Color(0xFF1C1C1E))) {
             // panel for the selected tool
-            Box(Modifier.fillMaxWidth().height(160.dp).padding(horizontal = 16.dp, vertical = 8.dp), Alignment.Center) {
+            Box(Modifier.fillMaxWidth().height(176.dp).padding(horizontal = 16.dp, vertical = 8.dp), Alignment.Center) {
                 ToolPanel(
                     tool, e, onChange = { set(it) }, adj = adj, onAdj = { adj = it },
                     at = { position.toFloat() / duration }, partRemoved = partRemoved,
@@ -671,15 +681,15 @@ private fun ToolPanel(
                 }
             }
         }
-        VTool.TEXT -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        VTool.TEXT -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             BasicTextField(
                 e.text, { onChange(e.copy(text = it)) },
-                Modifier.fillMaxWidth().clip(CircleShape).background(Color(0xFF2C2C2E)).padding(horizontal = 18.dp, vertical = 12.dp),
+                Modifier.fillMaxWidth().clip(CircleShape).background(Color(0xFF2C2C2E)).padding(horizontal = 18.dp, vertical = 10.dp),
                 singleLine = true, textStyle = TextStyle(color = white, fontSize = 16.sp), cursorBrush = SolidColor(VAccent),
                 decorationBox = { inner -> Box { if (e.text.isEmpty()) Text("Type text for the video", color = white.copy(.45f), fontSize = 16.sp); inner() } },
             )
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(TEXT_COLORS) { c ->
+                items(PEN_COLORS) { c ->
                     Box(
                         Modifier.size(30.dp).clip(CircleShape).background(Color(c))
                             .border(if (c == e.textColor) 3.dp else 1.dp, if (c == e.textColor) VAccent else white.copy(.4f), CircleShape)
@@ -687,10 +697,16 @@ private fun ToolPanel(
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("Top" to 0.12f, "Middle" to 0.5f, "Bottom" to 0.85f).forEach { (l, p) -> chip(l, e.textPos == p) { onChange(e.copy(textPos = p)) } }
-                Spacer(Modifier.width(8.dp))
-                listOf("S" to 0.04f, "M" to 0.06f, "L" to 0.09f).forEach { (l, z) -> chip(l, e.textSize == z) { onChange(e.copy(textSize = z)) } }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                chip("Plain", !e.textBox) { onChange(e.copy(textBox = false)) }
+                chip("Box", e.textBox) { onChange(e.copy(textBox = true)) }
+                Text("Size", color = white.copy(.7f), fontSize = 13.sp, modifier = Modifier.padding(start = 8.dp))
+                AppSlider(e.textSize, { onChange(e.copy(textSize = it)) }, Modifier.weight(1f), range = 0.03f..0.12f, label = "Text size", color = VAccent, track = white.copy(.25f))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Top", color = white.copy(.7f), fontSize = 13.sp)
+                AppSlider(e.textPos, { onChange(e.copy(textPos = it)) }, Modifier.weight(1f).padding(horizontal = 8.dp), range = 0.08f..0.92f, label = "Text position", color = VAccent, track = white.copy(.25f))
+                Text("Bottom", color = white.copy(.7f), fontSize = 13.sp)
             }
         }
         VTool.CUT -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {

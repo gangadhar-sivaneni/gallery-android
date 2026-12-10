@@ -220,10 +220,29 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     fun changeTrashDays(d: Int) { trashDays = d; prefs.edit().putInt("trashDays", d).apply() }
     /** Ask once per app run, so declining the delete dialog doesn't bring it straight back. */
     var trashSweepAsked = false
-    /** Trashed items older than [trashDays]; trashed time = Android's expiry minus its 30 days. */
-    fun expiredTrash(now: Long = System.currentTimeMillis()): List<Media> =
-        if (trashDays >= 30) emptyList()
-        else trash.filter { it.expires > 0 && it.expires - now <= (30L - trashDays) * 86_400_000 }
+    /**
+     * Trashed items kept longer than [trashDays]. Android's own 30-day clean-up only runs when the phone is idle
+     * and charging (and some phones never run it), so the app does it, for 30 days too. When an item went to the
+     * trash: Android's expiry minus its 30 days, or, where a phone leaves that blank, when Gallery first saw it there.
+     */
+    fun expiredTrash(now: Long = System.currentTimeMillis()): List<Media> = trash.filter { m ->
+        val at = listOfNotNull(m.expires.takeIf { it > 0 }?.minus(30 * DAY_MS), trashSeen[m.id]).minOrNull()
+        at != null && trashDue(at, trashDays, now)
+    }
+    private val trashSeen: MutableMap<Long, Long> = strings("trashSeen")
+        .mapNotNull { e -> e.split(':').takeIf { it.size == 2 }?.let { (k, v) -> k.toLongOrNull()?.let { id -> v.toLongOrNull()?.let { id to it } } } }
+        .toMap().toMutableMap()
+    private fun noteTrash(items: List<Media>, now: Long = System.currentTimeMillis()) {
+        val ids = items.map { it.id }.toSet()
+        val before = trashSeen.toMap()
+        trashSeen.keys.retainAll(ids)
+        ids.forEach { trashSeen.putIfAbsent(it, now) }
+        if (trashSeen != before) prefs.edit().putStringSet("trashSeen", trashSeen.map { (k, v) -> "$k:$v" }.toSet()).apply()
+    }
+
+    /** Set when another app asked to pick photos/videos; [pickedResult] hands the choice back. */
+    var externalPick by mutableStateOf<ExternalPick?>(null)
+    var pickedResult by mutableStateOf<List<Media>?>(null)
 
     // --- lock state (not persisted: locks again whenever the app leaves the screen) ---
     var vaultUnlocked by mutableStateOf(false)
@@ -287,6 +306,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         job = viewModelScope.launch {
             val (a, t) = withContext(Dispatchers.IO) { query(trashed = false) to query(trashed = true) }
             all = a; trash = t; loading = false; refreshing = false
+            noteTrash(t)
         }
     }
 
@@ -836,3 +856,11 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         Toast.makeText(getApplication(), "Tip: turn off these popups in Gallery Settings → Skip confirmations", Toast.LENGTH_LONG).show()
     }
 }
+
+const val DAY_MS = 86_400_000L
+
+/** Whether an item that went to the trash at [trashedAt] has been kept its [days]. */
+fun trashDue(trashedAt: Long, days: Int, now: Long) = now - trashedAt >= days * DAY_MS
+
+/** Another app's "choose a photo" request: what to show, and whether several may be chosen. */
+data class ExternalPick(val source: Source, val multiple: Boolean)

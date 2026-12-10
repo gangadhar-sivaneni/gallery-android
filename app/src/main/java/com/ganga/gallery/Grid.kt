@@ -115,7 +115,7 @@ private val SortBy.isDate get() = this == SortBy.TAKEN || this == SortBy.MODIFIE
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Unit)?, pick: Screen.Pick? = null) {
+fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Unit)?, pick: Screen.Pick? = null, choose: ExternalPick? = null) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
@@ -144,9 +144,12 @@ fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Uni
     val inVault = source == Source.Vault
     val bucket = source as? Source.Bucket
     // picker mode: every tap selects; the bar offers "Move here" / "Copy here"
-    val selecting = selected.isNotEmpty() || pick != null
+    val selecting = selected.isNotEmpty() || pick != null || choose?.multiple == true
     val home = onBack == null && pick == null
-    val title = bucket?.let { vm.albumName(it.id, it.name) } ?: source.title()
+    val title = when {
+        choose != null -> if (choose.multiple) "Choose photos" else "Choose a photo"
+        else -> bucket?.let { vm.albumName(it.id, it.name) } ?: source.title()
+    }
     val state = rememberLazyGridState()
     val cols = if (isLandscape()) (vm.columns * 1.8f).toInt() else vm.columns
     val haptic = LocalHapticFeedback.current
@@ -164,7 +167,7 @@ fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Uni
                 large = home && !selecting && !searching,
                 navigationIcon = {
                     when {
-                        pick != null -> IconButton({ onBack?.invoke() }) { Icon(Icons.Default.Close, "Cancel") }
+                        pick != null || choose != null -> IconButton({ onBack?.invoke() }) { Icon(Icons.Default.Close, "Cancel") }
                         selecting -> IconButton(done) { Icon(Icons.Default.Close, "Clear selection") }
                         searching -> IconButton({ searching = false; query = "" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search") }
                         onBack != null -> IconButton(onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -189,14 +192,18 @@ fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Uni
                         else -> Column {
                             Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
                             Text(
-                                if (inVault) "Locks when you leave" else if (vm.loading) "Loading…" else "${items.size} items", style = MaterialTheme.typography.labelMedium,
+                                if (inVault) "Locks when you leave" else if (vm.loading) "Loading…" else if (inTrash) "${items.size} items · deleted for good after ${vm.trashDays} days" else "${items.size} items", style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 },
                 actions = {
-                    if (selecting) {
+                    if (choose != null) {
+                        if (choose.multiple) TextButton({ vm.pickedResult = sel }, enabled = sel.isNotEmpty()) {
+                            Text(if (sel.isEmpty()) "Add" else "Add (${sel.size})", fontWeight = FontWeight.SemiBold)
+                        }
+                    } else if (selecting) {
                         val all = selected.size == items.size
                         IconButton({ selected = if (all) emptySet() else items.map { it.id }.toSet() }) {
                             Icon(if (all) Icons.Default.Deselect else Icons.Default.SelectAll, if (all) "Select none" else "Select all")
@@ -236,7 +243,7 @@ fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Uni
             )
         },
         bottomBar = {
-            AnimatedVisibility(selecting, enter = fadeIn(), exit = fadeOut()) {
+            AnimatedVisibility(selecting && choose == null, enter = fadeIn(), exit = fadeOut()) {
                 when {
                     pick != null -> PickBar(vm, sel, pick, ask, onBack)
                     inVault -> VaultBar(vm, sel, done)
@@ -312,7 +319,8 @@ fun MediaGrid(vm: GalleryViewModel, source: Source, ask: Ask, onBack: (() -> Uni
                                         onClick = {
                                             // the finger lifting after a long-press/drag isn't a tap
                                             if (android.os.SystemClock.uptimeMillis() >= suppressClickUntil) {
-                                                if (selecting) selected = if (isSel) selected - m.id else selected + m.id
+                                                if (choose != null && !choose.multiple) vm.pickedResult = listOf(m)
+                                                else if (selecting) selected = if (isSel) selected - m.id else selected + m.id
                                                 else vm.stack.add(Screen.Viewer(source, query, m.id))
                                             }
                                         },
