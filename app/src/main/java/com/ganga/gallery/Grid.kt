@@ -623,7 +623,7 @@ fun Thumb(
             modifier = Modifier.fillMaxSize().then(if (selecting) Modifier.scale(selScale).clip(RoundedCornerShape(selCorner)) else Modifier)
                 .background(MaterialTheme.colorScheme.surfaceVariant),
         )
-        if (m.isVideo) Text(
+        if (m.isVideo && m.duration > 0) Text( // 0 = Android couldn't read the length
             clock(m.duration),
             Modifier.align(Alignment.BottomStart).padding(if (compact) 3.dp else 6.dp)
                 .background(Color.Black.copy(.45f), CircleShape)

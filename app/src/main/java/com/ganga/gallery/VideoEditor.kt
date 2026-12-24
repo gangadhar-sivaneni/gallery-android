@@ -23,6 +23,10 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +65,8 @@ import androidx.media3.effect.RgbMatrix
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.common.C
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.CompositionPlayer
 import androidx.media3.transformer.EditedMediaItem
@@ -75,6 +81,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.automirrored.outlined.LastPage
 import androidx.compose.material.icons.automirrored.outlined.Redo
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.text.BasicTextField
@@ -215,6 +222,13 @@ private fun musicFx(volume: Float): List<AudioProcessor> = if (volume == 1f) emp
 @UnstableApi
 private fun speedFx(e: VEdit): List<Effect> = if (e.speed != 1f) listOf(SpeedChangeEffect(e.speed)) else emptyList()
 
+/** Speed for the live preview: its player accepts only this matched sound + picture pair, placed first. */
+@UnstableApi
+private fun previewSpeed(speed: Float) = if (speed == 1f) null else Effects.createExperimentalSpeedChangingEffect(object : SpeedProvider {
+    override fun getSpeed(timeUs: Long) = speed
+    override fun getNextSpeedChangeTimeUs(timeUs: Long) = C.TIME_UNSET
+})
+
 /** Audio for speed (pitch kept) and volume. Processors hold state, so every clip/preview needs a fresh list. */
 @UnstableApi
 private fun audioFx(e: VEdit): List<AudioProcessor> = buildList {
@@ -232,7 +246,10 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     // Media3's editing player: plays the same clips + effects the export renders, so the preview matches the result
-    val player = remember(m.uri) { CompositionPlayer.Builder(ctx).build() }
+    // swapping the clip while playing can time out, and this player never recovers from an error: start a new one instead
+    var tries by remember { mutableIntStateOf(0) }
+    var carry by remember { mutableStateOf<Pair<Long, Boolean>?>(null) } // position and playing, handed to the new player
+    val player = remember(m.uri, tries) { CompositionPlayer.Builder(ctx).build() }
     DisposableEffect(player) { onDispose { player.release() } }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { player.pause() }
 
@@ -240,12 +257,15 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
     var tool by remember { mutableStateOf(VTool.TRIM) }
     var duration by remember { mutableLongStateOf(m.duration.coerceAtLeast(1)) }
     var aspect by remember { mutableFloatStateOf(16f / 9f) }
+    var probed by remember { mutableStateOf(false) } // the video's real size and length are known (or can't be read)
     var previewScale by remember { mutableFloatStateOf(1f) }
     var previewH by remember { mutableIntStateOf(0) }
     val liveColor = remember { LiveColor() }
     var thumbs by remember { mutableStateOf<List<ImageBitmap>>(emptyList()) }
     var playing by remember { mutableStateOf(false) }
     var position by remember { mutableLongStateOf(0L) }
+    var scrub by remember { mutableStateOf<Long?>(null) } // where the finger is while the timeline is dragged
+    val clockText by remember { derivedStateOf { clock(scrub ?: position) } } // changes once a second, not every frame
     var progress by remember { mutableStateOf<Int?>(null) }
     var confirmExit by remember { mutableStateOf(false) }
     var adj by remember { mutableIntStateOf(0) } // 0 brightness, 1 contrast, 2 saturation
@@ -294,8 +314,9 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                         val short = minOf(w, h)
                         previewScale = if (short > 720f) 720f / short else 1f
                         previewH = if (previewScale < 1f) (((if (rot % 180 == 0) h else w) * previewScale).toInt() / 2 * 2) else 0
+                        probed = true
                     }
-                    val n = 10
+                    val n = timelineTiles(d)
                     // thumbnails appear one by one as they decode
                     val dw = if (rot % 180 == 0) w else h; val dh = if (rot % 180 == 0) h else w
                     val k = 160f / maxOf(dw, dh)
@@ -303,13 +324,14 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                         val f = r.getScaledFrameAtTime(
                             d * 1000L * i / n, MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
                             (dw * k).toInt().coerceAtLeast(1), (dh * k).toInt().coerceAtLeast(1),
-                        ) ?: continue
-                        val img = f.asImageBitmap()
+                        )
+                        val img = f?.asImageBitmap() ?: thumbs.lastOrNull() ?: continue // keep the strip in step with time
                         withContext(Dispatchers.Main) { thumbs = thumbs + img }
                     }
                 }
             }
         }
+        probed = true
     }
 
     // preview plays the whole video (so the timeline maps 1:1) with every effect, speed and volume applied;
@@ -323,25 +345,29 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
         text = e.text, textColor = e.textColor, textPos = e.textPos, textSize = e.textSize, textBox = e.textBox,
     )
     var first by remember { mutableStateOf(true) }
-    LaunchedEffect(previewKey, aspect, duration, previewH, vidH) {
-        if (!first) delay(250) // let a tap settle before rebuilding
-        val wasPlaying = player.isPlaying
-        val pos = if (first) 0L else posMs()
+    LaunchedEffect(previewKey, aspect, duration, previewH, vidH, probed, player) {
+        // building on guesses and swapping while that loads can time out and leave the player dead
+        if (!probed) return@LaunchedEffect
+        if (!first && carry == null) delay(250) // let a tap settle before rebuilding
+        val (pos, wasPlaying) = carry ?: ((if (first) 0L else posMs()) to player.isPlaying)
         runCatching {
+            val speed = previewSpeed(previewKey.speed)
             val item = EditedMediaItem.Builder(MediaItem.fromUri(m.uri)).setDurationUs(duration * 1000)
-                .setEffects(Effects(audioFx(previewKey), videoEffects(previewKey, aspect, liveColor, previewH, 12f * previewScale, if (previewH > 0) previewH else vidH) + speedFx(previewKey))).build()
+                .setEffects(Effects(listOfNotNull(speed?.first), listOfNotNull(speed?.second) + videoEffects(previewKey, aspect, liveColor, previewH, 12f * previewScale, if (previewH > 0) previewH else vidH))).build()
             player.setComposition(Composition.Builder(EditedMediaItemSequence.Builder(listOf(item)).build()).build(), (pos / previewKey.speed).toLong())
             speedNow = previewKey.speed
             player.prepare()
+            if (player.playerError != null) { carry = pos to wasPlaying; tries++; return@LaunchedEffect }
+            carry = null
             if (wasPlaying) player.play()
             first = false
         }.onFailure { android.util.Log.w("Gallery", "preview failed", it) }
     }
-    LaunchedEffect(e.mute, e.volume, e.originalSound) { player.volume = if (e.mute || !e.originalSound) 0f else e.volume.coerceAtMost(1f) }
+    LaunchedEffect(player, e.mute, e.volume, e.originalSound) { player.volume = if (e.mute || !e.originalSound) 0f else e.volume.coerceAtMost(1f) }
     LaunchedEffect(e.filter, e.brightness, e.contrast, e.saturation) {
         liveColor.set(e)
         // paused: redraw the current frame so the change shows; playing frames pick it up by themselves
-        if (!player.isPlaying) { delay(40); player.seekTo(player.currentPosition) }
+        if (!first && !player.isPlaying) { delay(40); player.seekTo(player.currentPosition) }
     }
 
     val partRemoved by remember { derivedStateOf { e.partAt(position.toFloat() / duration).first in e.removed } }
@@ -365,15 +391,18 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
             override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
         })
         while (true) {
+            // every frame while playing, so the timeline glides
+            if (playing) withFrameMillis { } else delay(80)
+            if (scrub != null || carry != null) continue
             position = posMs()
             val ed = e
             // jump over deleted parts while playing (paused, you can scrub into one to restore it)
             val part = ed.partAt(position.toFloat() / duration)
             if (playing && part.first in ed.removed) seekMs((part.second * duration).toLong())
             if (playing && position >= (ed.end * duration).toLong()) { player.pause(); seekMs((ed.start * duration).toLong()) }
-            delay(80)
         }
     }
+    LaunchedEffect(player) { player.followScrub { scrub?.let { (it / speedNow).toLong() } } }
 
     fun export() {
         player.pause()
@@ -486,7 +515,8 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
             } else {
                 AndroidView(
                     factory = { PlayerView(it).apply { this.player = player; useController = false } },
-                    modifier = Modifier.fillMaxSize().pointerInput(Unit) {
+                    update = { it.player = player },
+                    modifier = Modifier.fillMaxSize().pointerInput(player) {
                         detectTapGestures { if (player.isPlaying) player.pause() else { if (posMs() >= endMs) seekMs(startMs); player.play() } }
                     },
                 )
@@ -498,7 +528,7 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                 }
         // time · play · undo / redo
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("${clock(position)} / ${clock(duration)}", Modifier.weight(1f), color = Color.White, style = MaterialTheme.typography.bodyMedium)
+            Text("$clockText / ${clock(duration)}", Modifier.weight(1f), color = Color.White, style = MaterialTheme.typography.bodyMedium)
             IconButton({ if (player.isPlaying) player.pause() else { if (posMs() >= endMs) seekMs(startMs); player.play() } }) {
                 Icon(if (playing) Icons.Default.Pause else Icons.Default.PlayArrow, if (playing) "Pause" else "Play", Modifier.size(34.dp), tint = Color.White)
             }
@@ -537,10 +567,14 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
                 )
             }
             Timeline(
-                thumbs, e, { position.toFloat() / duration },
-                onTrim = { s, en -> set(e.copy(start = s, end = en)); seekMs(((if (s != e.start) s else en) * duration).toLong()) },
-                onSeek = { f -> seekMs((f * duration).toLong()) },
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                thumbs, timelineTiles(duration), e, { (scrub ?: position).toFloat() / duration },
+                onTrim = { s, en ->
+                    if (s != e.start || en != e.end) { scrub = ((if (s != e.start) s else en) * duration).toLong(); set(e.copy(start = s, end = en)) }
+                },
+                onSeek = { f -> scrub = (f * duration).toLong() },
+                onGrab = { player.pause() },
+                onDrop = { scrub?.let { position = it; seekMs(it) }; scrub = null },
+                modifier = Modifier.padding(vertical = 10.dp),
             )
             // tool tabs, the chosen one in yellow
             LazyRow(contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)) {
@@ -582,64 +616,106 @@ fun VideoEditor(vm: GalleryViewModel, m: Media, onBack: () -> Unit) {
     )
 }
 
-/** Frame strip with white trim handles, split lines, red deleted parts, and a playhead. Drag anywhere else to scrub. */
+/** Shortest part a trim may leave, as a fraction of the video. */
+private const val TRIM_GAP = 0.02f
+
+/**
+ * Frames on the timeline: one a second, so it moves at a steady pace.
+ * ponytail: at most 40, so very long videos scroll coarser; add pinch-to-zoom if that gets in the way.
+ */
+private fun timelineTiles(ms: Long) = (ms / 1000).toInt().coerceIn(10, 40)
+
+/**
+ * Frame strip that slides under a fixed line in the middle: it runs along while the video plays, and dragging it
+ * pauses and shows the frame under the line. White trim handles, split lines and red deleted parts ride on it.
+ */
 @Composable
 private fun Timeline(
-    thumbs: List<ImageBitmap>, e: VEdit, playhead: () -> Float, // lambda: playhead ticks redraw only the strip
-    onTrim: (Float, Float) -> Unit, onSeek: (Float) -> Unit, modifier: Modifier,
+    thumbs: List<ImageBitmap>, tiles: Int, e: VEdit, playhead: () -> Float, // lambda: playhead ticks only move the strip's layer
+    onTrim: (Float, Float) -> Unit, onSeek: (Float) -> Unit, onGrab: () -> Unit, onDrop: () -> Unit, modifier: Modifier,
 ) {
-    val grab = with(LocalDensity.current) { 24.dp.toPx() }
-    val primary = VAccent // playhead in the accent colour
+    val density = LocalDensity.current
+    val grab = with(density) { 24.dp.toPx() }
+    val stripDp = 52.dp * tiles
+    val strip = with(density) { stripDp.toPx() }
+    val line = VAccent
     val cur by rememberUpdatedState(e)
-    Box(modifier.fillMaxWidth().height(64.dp)) {
-        Row(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(Color(0xFF23252A))) {
-            thumbs.forEach { Image(it, null, Modifier.weight(1f).fillMaxHeight(), contentScale = ContentScale.Crop) }
-        }
-        Canvas(
-            Modifier.fillMaxSize().pointerInput(Unit) {
-                var mode = 0 // 1 start, 2 end, 5 scrub
+    val head by rememberUpdatedState(playhead)
+    val trim by rememberUpdatedState(onTrim)
+    val seek by rememberUpdatedState(onSeek)
+    val drop by rememberUpdatedState(onDrop)
+    val grabbed by rememberUpdatedState(onGrab)
+    val scope = rememberCoroutineScope()
+    // while a trim handle is held the strip stays put under the finger, then glides back to the line
+    var held by remember { mutableStateOf<Float?>(null) }
+    var glide by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    BoxWithConstraints(
+        modifier.fillMaxWidth().height(72.dp).clipToBounds()
+            .semantics { contentDescription = "Timeline" }
+            .pointerInput(strip) {
+                var mode = 0 // 1 start, 2 end, 5 slide
+                var at = 0f // the held handle, or the moment under the line
+                fun finish() {
+                    drop()
+                    val from = held ?: return
+                    glide = scope.launch {
+                        androidx.compose.animation.core.animate(from, head()) { v, _ -> held = v }
+                        held = null
+                    }
+                }
                 detectDragGestures(
                     onDragStart = { p ->
-                        val w = size.width.toFloat()
-                        val ed = cur
+                        glide?.cancel(); held = null
+                        grabbed()
+                        val now = head()
+                        val x = { f: Float -> size.width / 2f + (f - now) * strip }
+                        val toStart = kotlin.math.abs(p.x - x(cur.start)); val toEnd = kotlin.math.abs(p.x - x(cur.end))
                         mode = when {
-                            kotlin.math.abs(p.x - ed.start * w) < grab -> 1
-                            kotlin.math.abs(p.x - ed.end * w) < grab -> 2
-                            else -> 5
+                            minOf(toStart, toEnd) >= grab -> 5
+                            toStart < toEnd -> 1
+                            else -> 2
                         }
-                        if (mode == 5) onSeek((p.x / w).coerceIn(0f, 1f))
+                        at = when (mode) { 1 -> cur.start; 2 -> cur.end; else -> now }
+                        held = if (mode == 5) null else now
                     },
-                    onDrag = { ch, _ ->
+                    onDragEnd = ::finish, onDragCancel = ::finish,
+                    onDrag = { ch, d ->
                         ch.consume()
-                        val f = (ch.position.x / size.width).coerceIn(0f, 1f)
-                        val ed = cur
-                        val gap = 0.02f
+                        at = (at + (if (mode == 5) -d.x else d.x) / strip).coerceIn(0f, 1f)
                         when (mode) {
-                            1 -> onTrim(f.coerceAtMost(ed.end - gap), ed.end)
-                            2 -> onTrim(ed.start, f.coerceAtLeast(ed.start + gap))
-                            5 -> onSeek(f)
+                            1 -> trim(at.coerceAtMost(cur.end - TRIM_GAP), cur.end)
+                            2 -> trim(cur.start, at.coerceAtLeast(cur.start + TRIM_GAP))
+                            else -> seek(at)
                         }
                     },
                 )
             },
+    ) {
+        val half = constraints.maxWidth / 2f
+        Box(
+            Modifier.wrapContentWidth(Alignment.Start, unbounded = true).width(stripDp).height(64.dp).align(Alignment.CenterStart)
+                .graphicsLayer { translationX = half - (held ?: playhead()).coerceIn(0f, 1f) * strip },
         ) {
-            val w = size.width; val h = size.height
-            val dim = Color.Black.copy(alpha = .6f)
-            drawRect(dim, Offset.Zero, Size(e.start * w, h))
-            drawRect(dim, Offset(e.end * w, 0f), Size(w - e.end * w, h))
-            e.parts().forEach { (a, b) ->
-                if (a in e.removed) drawRect(Color(0xFFE53935).copy(alpha = .55f), Offset(a * w, 0f), Size((b - a) * w, h))
+            Row(Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).background(Color(0xFF23252A))) {
+                thumbs.forEach { Image(it, null, Modifier.width(52.dp).fillMaxHeight(), contentScale = ContentScale.Crop) }
             }
-            e.splits.forEach { x -> drawLine(Color.White, Offset(x * w, 0f), Offset(x * w, h), 2.dp.toPx()) }
-            // trim frame + handles
-            drawRoundRect(Color.White, Offset(e.start * w, 0f), Size((e.end - e.start) * w, h), CornerRadius(10.dp.toPx()), style = Stroke(3.dp.toPx()))
-            listOf(e.start * w, e.end * w).forEach { x ->
-                drawRoundRect(Color.White, Offset(x - 6.dp.toPx(), 0f), Size(12.dp.toPx(), h), CornerRadius(6.dp.toPx()))
+            Canvas(Modifier.fillMaxSize()) {
+                val w = size.width; val h = size.height
+                val dim = Color.Black.copy(alpha = .6f)
+                drawRect(dim, Offset.Zero, Size(e.start * w, h))
+                drawRect(dim, Offset(e.end * w, 0f), Size(w - e.end * w, h))
+                e.parts().forEach { (a, b) ->
+                    if (a in e.removed) drawRect(Color(0xFFE53935).copy(alpha = .55f), Offset(a * w, 0f), Size((b - a) * w, h))
+                }
+                e.splits.forEach { x -> drawLine(Color.White, Offset(x * w, 0f), Offset(x * w, h), 2.dp.toPx()) }
+                // trim frame + handles
+                drawRoundRect(Color.White, Offset(e.start * w, 0f), Size((e.end - e.start) * w, h), CornerRadius(10.dp.toPx()), style = Stroke(3.dp.toPx()))
+                listOf(e.start * w, e.end * w).forEach { x ->
+                    drawRoundRect(Color.White, Offset(x - 6.dp.toPx(), 0f), Size(12.dp.toPx(), h), CornerRadius(6.dp.toPx()))
+                }
             }
-            // playhead
-            val x = playhead().coerceIn(0f, 1f) * w
-            drawLine(primary, Offset(x, -4.dp.toPx()), Offset(x, h + 4.dp.toPx()), 3.dp.toPx())
         }
+        Box(Modifier.align(Alignment.Center).width(3.dp).fillMaxHeight().background(line, CircleShape))
     }
 }
 
@@ -656,7 +732,13 @@ private fun ToolPanel(
         Modifier.clip(CircleShape).background(if (sel) VAccent else Color(0xFF2C2C2E)).clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 7.dp),
     ) { Text(label, color = if (sel) MaterialTheme.colorScheme.onPrimary else white, fontSize = 13.sp) }
     when (tool) {
-        VTool.TRIM -> hint("Drag the white handles on the timeline to choose the part to keep")
+        VTool.TRIM -> Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                DarkAction(Icons.Outlined.FirstPage, "Start here") { val f = at(); if (f < e.end - TRIM_GAP) onChange(e.copy(start = f)) }
+                DarkAction(Icons.AutoMirrored.Outlined.LastPage, "End here") { val f = at(); if (f > e.start + TRIM_GAP) onChange(e.copy(end = f)) }
+            }
+            hint("Slide the timeline to a moment and tap, or drag the white handles")
+        }
         VTool.MUSIC -> Column(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             horizontalAlignment = if (e.music == null) Alignment.CenterHorizontally else Alignment.Start,

@@ -389,6 +389,18 @@ private fun ImmersiveMode(hide: Boolean) {
     }
 }
 
+@Composable
+private fun CantOpen(m: Media, verb: String, onTap: () -> Unit) {
+    val ctx = LocalContext.current
+    Column(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { onTap() }) }, verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(Icons.Outlined.BrokenImage, null, Modifier.size(64.dp), tint = Color.White.copy(.7f))
+        Spacer(Modifier.height(12.dp))
+        Text("Can't $verb this ${m.name.substringAfterLast('.', "file").uppercase()} file", color = Color.White)
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton({ openWith(ctx, m) }) { Text("Open with another app", color = Color.White) }
+    }
+}
+
 /** Pinch / double-tap zoom and pan. Single-finger swipes pass through to the pager when not zoomed. */
 @Composable
 private fun ZoomableImage(m: Media, current: Boolean, epoch: Int, onTap: () -> Unit) {
@@ -400,13 +412,7 @@ private fun ZoomableImage(m: Media, current: Boolean, epoch: Int, onTap: () -> U
     var failed by remember(m.uri) { mutableStateOf(false) }
     if (failed) {
         // e.g. TIFF/PSD or a damaged file: say so and offer another app instead of a blank screen
-        Column(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures(onTap = { onTap() }) }, verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-            Icon(Icons.Outlined.BrokenImage, null, Modifier.size(64.dp), tint = Color.White.copy(.7f))
-            Spacer(Modifier.height(12.dp))
-            Text("Can't preview this ${m.name.substringAfterLast('.', "file").uppercase()} file", color = Color.White)
-            Spacer(Modifier.height(12.dp))
-            OutlinedButton({ openWith(ctx, m) }) { Text("Open with another app", color = Color.White) }
-        }
+        CantOpen(m, "preview", onTap)
         return
     }
     fun clamp(o: Offset, s: Float): Offset {
@@ -480,15 +486,29 @@ private fun VideoPage(
         return
     }
     val ctx = LocalContext.current
-    val player = remember(m.uri) {
-        ExoPlayer.Builder(ctx).setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000).build().apply {
-            // a same-named .srt/.vtt/.ass next to the video is offered as subtitles (needs All files access to read)
-            setMediaItem(MediaItem.Builder().setUri(m.uri).setSubtitleConfigurations(sidecarSubtitles(m)).build())
-            vm.videoPosition(m).takeIf { it > 0 }?.let { seekTo(it); vm.toast("Resumed at ${duration(it)}") }
-            prepare()
-            playWhenReady = vm.autoplay
-            repeatMode = if (vm.loopVideos) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
-        }
+    var useVlc by remember(m.uri) { mutableStateOf(false) }
+    var failed by remember(m.uri) { mutableStateOf(false) }
+    if (failed) { CantOpen(m, "play") { onControls(!controls) }; return }
+    var startAt by remember(m.uri) {
+        mutableLongStateOf(vm.videoPosition(m).also { if (it > 0) vm.toast("Resumed at ${duration(it)}") })
+    }
+    val player: Player = remember(m.uri, useVlc) {
+        // a same-named .srt/.vtt/.ass next to the video is offered as subtitles (needs All files access to read)
+        val item = MediaItem.Builder().setUri(m.uri).setSubtitleConfigurations(sidecarSubtitles(m)).build()
+        val p = if (useVlc) VlcPlayer(ctx, item, startAt, vm.autoplay)
+        else ExoPlayer.Builder(ctx, androidx.media3.exoplayer.DefaultRenderersFactory(ctx).setEnableDecoderFallback(true))
+            .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
+            // other apps' music pauses while a video plays, and the video pauses when headphones are unplugged
+            .setAudioAttributes(androidx.media3.common.AudioAttributes.Builder().setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            .setHandleAudioBecomingNoisy(true)
+            .build().apply {
+                setMediaItem(item, startAt)
+                prepare()
+                playWhenReady = vm.autoplay
+            }
+        // subtitles inside the video start shown, as their button says
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon().setSelectTextByDefault(true).build()
+        p.apply { repeatMode = if (vm.loopVideos) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
     }
     val activity = ctx as Activity
     val pipSupported = remember { ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) }
@@ -501,9 +521,20 @@ private fun VideoPage(
         val l = object : Player.Listener {
             override fun onIsPlayingChanged(p: Boolean) { isPlaying = p }
             override fun onVideoSizeChanged(v: androidx.media3.common.VideoSize) { videoSize = v }
-            override fun onTracksChanged(t: androidx.media3.common.Tracks) { hasSubs = t.containsType(androidx.media3.common.C.TRACK_TYPE_TEXT) }
+            override fun onTracksChanged(t: androidx.media3.common.Tracks) {
+                hasSubs = t.containsType(androidx.media3.common.C.TRACK_TYPE_TEXT)
+            }
+            override fun onPlaybackStateChanged(s: Int) {
+                if (!useVlc && (s == Player.STATE_READY || s == Player.STATE_ENDED) && needsVlc(player.currentTracks, m.mime)) useVlc = true
+            }
+            // the phone's decoders gave up: carry on from the same spot with VLC's; if that fails too, say so
+            override fun onPlayerError(e: androidx.media3.common.PlaybackException) {
+                android.util.Log.w("Gallery", "playback failed (vlc=$useVlc)", e)
+                if (useVlc) failed = true else { startAt = player.currentPosition; useVlc = true }
+            }
         }
         player.addListener(l)
+        if (useVlc && player.playerError != null) failed = true // the file could not even be opened
         onDispose {
             vm.saveVideoPosition(m, player.currentPosition, player.duration)
             vm.pipParams = null; vm.pipAuto = false
@@ -526,7 +557,7 @@ private fun VideoPage(
         vm.pipParams = p; vm.pipAuto = isPlaying
         runCatching { activity.setPictureInPictureParams(p) }
     }
-    LaunchedEffect(speed) { player.setPlaybackSpeed(speed) }
+    LaunchedEffect(player, speed) { player.setPlaybackSpeed(speed) }
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
         if (!activity.isInPictureInPictureMode) player.pause() // keep playing in the PiP window
         vm.saveVideoPosition(m, player.currentPosition, player.duration)
@@ -551,7 +582,7 @@ private fun VideoPage(
     var hudLeft by remember { mutableStateOf(true) }
     var hudLevel by remember { mutableFloatStateOf(0f) }
     var askWrite by remember { mutableStateOf(false) }
-    val gestures = if (locked || vm.inPip) Modifier else Modifier.pointerInput(Unit) {
+    val gestures = if (locked || vm.inPip) Modifier else Modifier.pointerInput(player) {
         val edge = 56.dp.toPx() // keep clear of the status bar pull-down and the seek bar
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -608,7 +639,7 @@ private fun VideoPage(
     }
     // controls hide by themselves a moment after playback starts
     LaunchedEffect(controls, isPlaying) { if (controls && isPlaying && !locked) { delay(3500); onControls(false) } }
-    val taps = if (locked || vm.inPip) Modifier else Modifier.pointerInput(Unit) {
+    val taps = if (locked || vm.inPip) Modifier else Modifier.pointerInput(player) {
         detectTapGestures(
             onTap = { onControls(!controls) },
             // double-tap the left / right half to jump 10 s back / forward
@@ -620,7 +651,7 @@ private fun VideoPage(
             factory = {
                 PlayerView(it).apply { this.player = player; useController = false }
             },
-            update = { pv -> pv.resizeMode = aspect.mode },
+            update = { pv -> pv.player = player; pv.resizeMode = aspect.mode },
             modifier = aspect.ratio?.let { Modifier.aspectRatio(it) } ?: Modifier.fillMaxSize(),
         )
         AnimatedVisibility(controls && !locked && !vm.inPip, Modifier.align(Alignment.BottomCenter), enter = fadeIn(), exit = fadeOut()) {
@@ -728,10 +759,22 @@ private fun RoundAct(a: Act, fill: Color, modifier: Modifier) = IconButton(
     a.onClick, modifier.size(56.dp), colors = IconButtonDefaults.iconButtonColors(containerColor = fill),
 ) { Icon(a.icon, a.label, Modifier.size(26.dp), tint = a.tint) }
 
+/**
+ * Shows the frame under the finger while a timeline is dragged ([target] = ms, null when not dragging). Waits for each
+ * frame before asking for the newest position, so a fast drag never piles up seeks that show nothing.
+ */
+suspend fun Player.followScrub(target: () -> Long?) = snapshotFlow(target).collect { ms ->
+    if (ms != null) {
+        seekTo(ms)
+        delay(40)
+        kotlinx.coroutines.withTimeoutOrNull(400) { while (playbackState == Player.STATE_BUFFERING) delay(16) }
+    }
+}
+
 /** Play/pause · time · seek bar · subtitles · mute, in one row above the bottom bar (like the phone's own player). */
 @Composable
 private fun VideoControls(player: Player, playing: Boolean, hasSubs: Boolean, modifier: Modifier) {
-    var pos by remember { mutableLongStateOf(player.currentPosition) }
+    var pos by remember(player) { mutableLongStateOf(player.currentPosition) }
     var dur by remember { mutableLongStateOf(player.duration.coerceAtLeast(0L)) }
     var drag by remember { mutableStateOf<Float?>(null) }
     var muted by remember { mutableStateOf(player.volume == 0f) }
@@ -743,6 +786,9 @@ private fun VideoControls(player: Player, playing: Boolean, hasSubs: Boolean, mo
             if (playing) withFrameMillis { } else delay(250)
         }
     }
+    // the video holds still and follows the finger, then carries on if it was playing
+    var resume by remember { mutableStateOf(false) }
+    LaunchedEffect(player) { player.followScrub { drag?.let { (it * dur).toLong() } } }
     val fraction = { drag ?: if (dur > 0) (pos.toFloat() / dur).coerceIn(0f, 1f) else 0f }
     // the clock text only changes once a second, so it only recomposes once a second
     val secs by remember { derivedStateOf { ((drag?.let { it * dur } ?: pos.toFloat()) / 1000).toLong() } }
@@ -755,7 +801,12 @@ private fun VideoControls(player: Player, playing: Boolean, hasSubs: Boolean, mo
         Text(clock(secs * 1000), color = Color.White, style = timeStyle)
         SeekLine(
             fraction,
-            onSeek = { drag = it }, onDone = { drag?.let { player.seekTo((it * dur).toLong()) }; drag = null },
+            onSeek = { if (drag == null) { resume = player.playWhenReady; player.pause() }; drag = it },
+            onDone = {
+                drag?.let { pos = (it * dur).toLong(); player.seekTo(pos) }
+                drag = null
+                if (resume) player.play()
+            },
             modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
         )
         Text(clock(dur), color = Color.White.copy(.8f), style = timeStyle)

@@ -27,7 +27,7 @@ Gallery works only with what is on your phone. It has **no internet permission, 
 3. If Play Protect shows *"unknown developer"*, tap **More details → Install anyway**. Any app from outside the Play Store gets this warning.
 4. Open **Gallery** and allow access to photos and videos.
 
-**Requirements:** Android 11 or newer, about 15 MB of space.
+**Requirements:** Android 11 or newer, about 120 MB of space (most of it is the built-in video decoders).
 
 ## Features
 
@@ -43,6 +43,7 @@ Gallery works only with what is on your phone. It has **no internet permission, 
 ### View
 - Zoom photos with pinch and double-tap. Slideshow. Opens JPEG, PNG, WebP, HEIC, GIF, SVG and more.
 - Video player:
+  - plays practically any format: MP4, MKV, MOV, AVI, WMV, FLV, MPG and more, including AC3, DTS and other sound your phone can't decode itself
   - skip 10 seconds back or forward
   - hold the screen for **2x speed**
   - swipe the left side for **phone brightness** and the right side for **volume**
@@ -102,8 +103,10 @@ To run the unit tests:
 
 ## Built with
 
-Kotlin · Jetpack Compose (Material 3) · Media3 ExoPlayer and Transformer · Coil 3 · AndroidX Biometric and ExifInterface
+Kotlin · Jetpack Compose (Material 3) · Media3 ExoPlayer and Transformer · libVLC · Coil 3 · AndroidX Biometric and ExifInterface
 
 ## License
 
 [MIT](LICENSE). Developed by **Gangadhar Sivaneni**.
+
+Includes [libVLC](https://code.videolan.org/videolan/libvlc-android) by VideoLAN, unmodified, under the [LGPL 2.1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).

@@ -11,13 +11,16 @@ android {
         applicationId = "com.ganga.gallery"
         minSdk = 30 // MediaStore trash/favorite APIs
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.3"
+        versionCode = 6
+        versionName = "2.4"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } // phones; VLC adds ~23 MB for each
     }
+    packaging { jniLibs.useLegacyPackaging = true } // compress VLC's libraries: halves the download
     buildTypes {
+        debug { ndk { abiFilters += "x86_64" } } // emulator
         release {
             isMinifyEnabled = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug") // personal sideload
         }
     }
@@ -40,6 +43,7 @@ dependencies {
     implementation("androidx.media3:media3-session:1.11.1") // play/pause buttons in the picture-in-picture window
     implementation("androidx.media3:media3-transformer:1.11.1")
     implementation("androidx.media3:media3-effect:1.11.1")
+    implementation("org.videolan.android:libvlc-all:3.7.8") // plays formats the phone has no decoder for
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("androidx.print:print:1.1.0")
     implementation("androidx.biometric:biometric:1.1.0")
