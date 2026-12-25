@@ -487,6 +487,7 @@ private fun VideoPage(
     }
     val ctx = LocalContext.current
     var useVlc by remember(m.uri) { mutableStateOf(false) }
+    var tooBig by remember(m.uri) { mutableStateOf(false) } // more than the phone's video chip can take, like 4K on many phones
     var failed by remember(m.uri) { mutableStateOf(false) }
     if (failed) { CantOpen(m, "play") { onControls(!controls) }; return }
     var startAt by remember(m.uri) {
@@ -495,13 +496,22 @@ private fun VideoPage(
     val player: Player = remember(m.uri, useVlc) {
         // a same-named .srt/.vtt/.ass next to the video is offered as subtitles (needs All files access to read)
         val item = MediaItem.Builder().setUri(m.uri).setSubtitleConfigurations(sidecarSubtitles(m)).build()
-        val p = if (useVlc) VlcPlayer(ctx, item, startAt, vm.autoplay)
+        val p = if (useVlc) VlcPlayer(ctx, item, startAt, vm.autoplay, tooBig)
         else ExoPlayer.Builder(ctx, androidx.media3.exoplayer.DefaultRenderersFactory(ctx).setEnableDecoderFallback(true))
             .setSeekBackIncrementMs(10_000).setSeekForwardIncrementMs(10_000)
             // other apps' music pauses while a video plays, and the video pauses when headphones are unplugged
             .setAudioAttributes(androidx.media3.common.AudioAttributes.Builder().setUsage(androidx.media3.common.C.USAGE_MEDIA).setContentType(androidx.media3.common.C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .build().apply {
+                // Android's own software decoder stutters on big videos; VLC's uses every core
+                addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                    var decoder = ""
+                    override fun onVideoDecoderInitialized(t: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, name: String, at: Long, took: Long) { decoder = name }
+                    // comes right after the decoder's name
+                    override fun onVideoInputFormatChanged(t: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, f: androidx.media3.common.Format, r: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                        if (slowDecoder(decoder, f.width, f.height)) { tooBig = true; useVlc = true }
+                    }
+                })
                 setMediaItem(item, startAt)
                 prepare()
                 playWhenReady = vm.autoplay
@@ -821,6 +831,9 @@ private fun VideoControls(player: Player, playing: Boolean, hasSubs: Boolean, mo
     }
 }
 
+/** A finger held still wobbles by a pixel or two. Follows [x] with a little slack, so the wobble moves nothing. */
+fun steady(last: Float, x: Float, slack: Float) = last + (x - last).let { if (it > slack) it - slack else if (it < -slack) it + slack else 0f }
+
 /** Thin white seek line with a small round knob; drag or tap to jump. */
 @Composable
 private fun SeekLine(fraction: () -> Float, onSeek: (Float) -> Unit, onDone: () -> Unit, modifier: Modifier) {
@@ -832,10 +845,15 @@ private fun SeekLine(fraction: () -> Float, onSeek: (Float) -> Unit, onDone: () 
         modifier.height(32.dp)
             .semantics { contentDescription = "Seek"; progressBarRangeInfo = ProgressBarRangeInfo(fraction(), 0f..1f) }
             .pointerInput(Unit) {
+                var x = 0f
                 detectHorizontalDragGestures(
-                    onDragStart = { active = true; seek((it.x / size.width).coerceIn(0f, 1f)) },
+                    onDragStart = { active = true; x = it.x; seek((x / size.width).coerceIn(0f, 1f)) },
                     onDragEnd = { active = false; done() }, onDragCancel = { active = false; done() },
-                ) { ch, _ -> ch.consume(); seek((ch.position.x / size.width).coerceIn(0f, 1f)) }
+                ) { ch, _ ->
+                    ch.consume()
+                    x = steady(x, ch.position.x, 2.dp.toPx())
+                    seek((x / size.width).coerceIn(0f, 1f))
+                }
             }
             .pointerInput(Unit) { detectTapGestures { seek((it.x / size.width).coerceIn(0f, 1f)); done() } },
     ) {

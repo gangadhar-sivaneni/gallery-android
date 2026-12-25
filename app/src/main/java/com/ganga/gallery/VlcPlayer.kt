@@ -45,13 +45,17 @@ fun needsVlc(t: Tracks, mime: String): Boolean {
         (!t.containsType(C.TRACK_TYPE_AUDIO) && mime !in setOf("video/mp4", "video/quicktime", "video/3gpp", "video/3gpp2"))
 }
 
+/** True when Android fell back to its slow software decoder for a video larger than Full HD. */
+fun slowDecoder(name: String, width: Int, height: Int) =
+    (name.startsWith("c2.android.") || name.startsWith("OMX.google.")) && width * height > 1920 * 1088
+
 /**
  * Plays what the phone's own decoders can't (AC3/DTS sound, MPEG-2, DivX, WMV, FLV…) with VLC's built-in ones.
  * It is a normal media3 [Player], so the viewer's controls, gestures and picture-in-picture work unchanged.
  * ponytail: doesn't pause when headphones are unplugged (ExoPlayer does); add a BECOMING_NOISY receiver if missed.
  */
 @OptIn(UnstableApi::class)
-class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: Long, autoplay: Boolean) : SimpleBasePlayer(Looper.getMainLooper()) {
+class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: Long, autoplay: Boolean, tooBig: Boolean = false) : SimpleBasePlayer(Looper.getMainLooper()) {
     private val mp = MediaPlayer(engine(ctx))
     private val file = runCatching { ctx.contentResolver.openFileDescriptor(item.localConfiguration!!.uri, "r") }.getOrNull()
     private var status = if (file == null) STATE_IDLE else STATE_BUFFERING
@@ -138,7 +142,9 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
     init {
         if (file != null) {
             org.videolan.libvlc.Media(engine(ctx), file.fileDescriptor).apply {
-                setHWDecoderEnabled(true, false)
+                setHWDecoderEnabled(!tooBig, false)
+                // no edge smoothing: hardly visible at this size, and it lets the processor keep up
+                if (tooBig) addOption(":avcodec-skiploopfilter=4")
                 addOption(":sub-track=0") // show the first subtitle track inside the file
                 if (startMs > 0) addOption(":start-time=${startMs / 1000f}")
                 if (!autoplay) addOption(":start-paused")

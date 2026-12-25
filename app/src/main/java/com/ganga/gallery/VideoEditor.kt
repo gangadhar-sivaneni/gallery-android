@@ -655,6 +655,7 @@ private fun Timeline(
             .pointerInput(strip) {
                 var mode = 0 // 1 start, 2 end, 5 slide
                 var at = 0f // the held handle, or the moment under the line
+                var raw = 0f // the same before taking out the finger's wobble
                 fun finish() {
                     drop()
                     val from = held ?: return
@@ -676,12 +677,15 @@ private fun Timeline(
                             else -> 2
                         }
                         at = when (mode) { 1 -> cur.start; 2 -> cur.end; else -> now }
+                        raw = at
                         held = if (mode == 5) null else now
                     },
                     onDragEnd = ::finish, onDragCancel = ::finish,
                     onDrag = { ch, d ->
                         ch.consume()
-                        at = (at + (if (mode == 5) -d.x else d.x) / strip).coerceIn(0f, 1f)
+                        val slack = 2.dp.toPx() / strip
+                        raw = (raw + (if (mode == 5) -d.x else d.x) / strip).coerceIn(-slack, 1 + slack) // so both ends can be reached
+                        at = steady(at, raw, slack).coerceIn(0f, 1f)
                         when (mode) {
                             1 -> trim(at.coerceAtMost(cur.end - TRIM_GAP), cur.end)
                             2 -> trim(cur.start, at.coerceAtLeast(cur.start + TRIM_GAP))
