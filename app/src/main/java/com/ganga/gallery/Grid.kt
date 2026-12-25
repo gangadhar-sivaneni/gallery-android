@@ -671,9 +671,10 @@ fun ViewOptionsSheet(vm: GalleryViewModel, onDismiss: () -> Unit) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SortBy.entries.forEach { s -> FilterChip(vm.sortBy == s, { vm.setSort(s, vm.ascending) }, { Text(s.label) }) }
             }
+            val az = vm.sortBy == SortBy.NAME || vm.sortBy == SortBy.PATH
             if (vm.sortBy != SortBy.RANDOM) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!vm.ascending, { vm.setSort(vm.sortBy, false) }, { Text("Descending") }, leadingIcon = { Icon(Icons.Default.ArrowDownward, null, Modifier.size(16.dp)) })
-                FilterChip(vm.ascending, { vm.setSort(vm.sortBy, true) }, { Text("Ascending") }, leadingIcon = { Icon(Icons.Default.ArrowUpward, null, Modifier.size(16.dp)) })
+                FilterChip(!vm.ascending, { vm.setSort(vm.sortBy, false) }, { Text(if (az) "Z to A" else "Descending") }, leadingIcon = { Icon(Icons.Default.ArrowDownward, null, Modifier.size(16.dp)) })
+                FilterChip(vm.ascending, { vm.setSort(vm.sortBy, true) }, { Text(if (az) "A to Z" else "Ascending") }, leadingIcon = { Icon(Icons.Default.ArrowUpward, null, Modifier.size(16.dp)) })
             }
             Spacer(Modifier.height(8.dp))
             Text("Group by", style = MaterialTheme.typography.titleSmall)

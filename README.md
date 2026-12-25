@@ -34,7 +34,7 @@ Gallery works only with what is on your phone. It has **no internet permission, 
 ### Browse
 - **All**, **Photos**, **Videos** and **Albums** tabs, with smooth scrolling through thousands of items.
 - Smart dates: camera shots are sorted by when they were taken, and downloads by when they arrived on the phone.
-- Group by day, month or year. Sort by date, name, path, size or random. Pinch to change the column count.
+- Group by day, month or year. Sort by date, name (2 comes before 10), path, size or random. Pinch to change the column count.
 - Drag-to-select many items with one finger. Fast scroller. Search by name.
 - Smart collections: Camera, Screenshots, WhatsApp, Downloads, Last 30 days and Large files.
 - Albums: rename, change cover, pin, hide, sort, and move or copy items between albums.

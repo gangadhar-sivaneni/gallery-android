@@ -74,6 +74,13 @@ enum class DateMode(val label: String, val hint: String) {
 enum class PinKind(val label: String) { APP("App lock"), VAULT("Private folder") }
 enum class PinAction { CHANGE, ENABLE_APP_LOCK, DISABLE_APP_LOCK }
 
+/** A to Z the way people read it: IMG_2 before IMG_10, capitals and accents next to their plain letters. */
+private inline fun <T> List<T>.sortedByName(name: (T) -> String): List<T> {
+    val c = android.icu.text.Collator.getInstance() as android.icu.text.RuleBasedCollator
+    c.numericCollation = true
+    return map { c.getCollationKey(name(it)) to it }.sortedBy { it.first }.map { it.second }
+}
+
 /** Automatic collections built from where files live; no manual sorting needed. */
 enum class Smart(val label: String) {
     CAMERA("Camera"), SCREENSHOTS("Screenshots"), WHATSAPP("WhatsApp"), DOWNLOADS("Downloads"),
@@ -390,8 +397,8 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
         val s = when (sortBy) {
             SortBy.TAKEN -> list.sortedBy { it.date }
             SortBy.MODIFIED -> list.sortedBy { it.modified }
-            SortBy.NAME -> list.sortedBy { it.name.lowercase() }
-            SortBy.PATH -> list.sortedBy { (it.path + it.name).lowercase() }
+            SortBy.NAME -> list.sortedByName { it.name }
+            SortBy.PATH -> list.sortedByName { it.path + it.name }
             SortBy.SIZE -> list.sortedBy { it.size }
             SortBy.RANDOM -> list.shuffled(java.util.Random(42)) // stable between reloads
         }
@@ -429,7 +436,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
             }
         val sorted = when (albumSort) {
             AlbumSort.RECENT -> list.sortedByDescending { it.latest }
-            AlbumSort.NAME -> list.sortedBy { it.name.lowercase() }
+            AlbumSort.NAME -> list.sortedByName { it.name }
             AlbumSort.COUNT -> list.sortedByDescending { it.count }
             AlbumSort.SIZE -> list.sortedByDescending { it.size }
         }
