@@ -1,6 +1,7 @@
 package com.ganga.gallery
 
 import android.content.Context
+import android.graphics.PixelFormat
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Looper
@@ -9,6 +10,7 @@ import android.system.Os
 import android.system.OsConstants
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.ViewGroup
 import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -76,6 +78,9 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
         .setOnAudioFocusChangeListener { if (it < 0 && it != AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK && !mp.isReleased) pause() }.build()
 
     private var view: SurfaceView? = null
+    // The phone's decoder draws straight to the screen (copying each frame made big videos lag), so VLC can't paint
+    // subtitles into the picture: they get this see-through layer on top of it
+    private var subs: SurfaceView? = null
     private val resized = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> fit(v) }
 
     /** PlayerView gives the surface the shape to show (fit, crop, stretch, 16:9…), so VLC just fills it. */
@@ -99,6 +104,7 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
     private fun attach(v: SurfaceView) = mp.vlcVout.run {
         if (areViewsAttached()) detachViews()
         setVideoView(v)
+        subs?.let { setSubtitlesView(it) }
         attachViews()
         fit(v)
     }
@@ -108,19 +114,31 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
         override fun surfaceCreated(h: SurfaceHolder) {
             val v = view ?: return
             if (!started || mp.vlcVout.areViewsAttached()) return
+            redraw = true
             attach(v)
             mp.setVideoTrackEnabled(true)
-            if (status == STATE_READY) mp.time = position()
         }
         override fun surfaceChanged(h: SurfaceHolder, format: Int, width: Int, height: Int) {}
         override fun surfaceDestroyed(h: SurfaceHolder) {}
+    }
+
+    /**
+     * Back from Home while paused: the new surface is empty, and VLC draws nothing on it until its decoder starts afresh,
+     * so reselect the picture and jump to the same spot. While playing the next frame comes by itself.
+     */
+    private var redraw = false
+    private fun redrawPaused() {
+        redraw = false
+        val t = mp.videoTrack
+        if (wantPlay || status != STATE_READY || t < 0) return
+        mp.videoTrack = -1; mp.videoTrack = t
+        mp.time = position()
     }
 
     init {
         if (file != null) {
             org.videolan.libvlc.Media(engine(ctx), file.fileDescriptor).apply {
                 setHWDecoderEnabled(true, false)
-                addOption(":no-mediacodec-dr") // lets VLC draw subtitles into the picture
                 addOption(":sub-track=0") // show the first subtitle track inside the file
                 if (startMs > 0) addOption(":start-time=${startMs / 1000f}")
                 if (!autoplay) addOption(":start-paused")
@@ -145,7 +163,7 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
             MediaPlayer.Event.Paused -> { status = STATE_READY; tick(position()) }
             MediaPlayer.Event.TimeChanged -> { tick(e.timeChanged); return } // read through the position supplier
             MediaPlayer.Event.LengthChanged -> if (e.lengthChanged > 0) length = e.lengthChanged
-            MediaPlayer.Event.Vout -> if (e.voutCount > 0) { sawPicture = true; firstFrame = true; readSize() }
+            MediaPlayer.Event.Vout -> if (e.voutCount > 0) { sawPicture = true; firstFrame = true; readSize(); if (redraw) redrawPaused() }
             MediaPlayer.Event.ESAdded -> if (e.esChangedType == IMedia.Track.Type.Text) hasSubs = true else return
             MediaPlayer.Event.EndReached -> when {
                 !sawPicture && length <= 0 -> { status = STATE_IDLE; error = failure() } // nothing in it could be read
@@ -244,6 +262,9 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
         detach()
         view = v
         v.addOnLayoutChangeListener(resized)
+        (v.parent as? ViewGroup)?.let { p ->
+            subs = SurfaceView(v.context).apply { setZOrderMediaOverlay(true); holder.setFormat(PixelFormat.TRANSLUCENT) }.also { p.addView(it, p.indexOfChild(v) + 1, ViewGroup.LayoutParams(-1, -1)) }
+        }
         attach(v)
         v.holder.addCallback(surface)
         // VLC drops the picture if it starts without a surface, so playback begins here
@@ -262,6 +283,8 @@ class VlcPlayer(private val ctx: Context, private val item: MediaItem, startMs: 
         view?.let { it.removeOnLayoutChangeListener(resized); it.holder.removeCallback(surface) }
         view = null
         if (mp.vlcVout.areViewsAttached()) mp.vlcVout.detachViews()
+        subs?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        subs = null
     }
 
     override fun handleRelease(): ListenableFuture<*> {
