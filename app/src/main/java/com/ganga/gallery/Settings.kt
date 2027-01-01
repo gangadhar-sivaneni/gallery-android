@@ -124,10 +124,11 @@ fun SettingsScreen(vm: GalleryViewModel, onBack: () -> Unit) {
                 SliderRow(Icons.Outlined.Slideshow, "Slideshow speed", "${vm.slideSeconds} seconds per photo", vm.slideSeconds, 1..15, vm::setSlide)
             }
 
-            Group("Video player", "Autoplay, loop, resume", Icons.Outlined.PlayCircle) {
+            Group("Video player", "Autoplay, loop, resume, controls", Icons.Outlined.PlayCircle) {
                 ToggleRow(Icons.Outlined.PlayCircle, "Autoplay", "Start playing as soon as a video opens", vm.autoplay, vm::changeAutoplay)
                 ToggleRow(Icons.Outlined.Repeat, "Loop", "Play videos again when they end", vm.loopVideos, vm::setLoop)
                 ToggleRow(Icons.Outlined.History, "Resume playback", "Continue from where you stopped", vm.resumeVideos, vm::changeResume)
+                ChoiceRow(Icons.Outlined.Timer, "Hide controls after", listOf(3, 5, 10, 0), vm.controlsSeconds, { if (it == 0) "Never" else "${it}s" }, vm::changeControlsSeconds)
             }
 
             Group("Editing", "Confirmations for edits and moves", Icons.Outlined.Edit) {

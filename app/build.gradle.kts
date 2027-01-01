@@ -11,8 +11,8 @@ android {
         applicationId = "com.ganga.gallery"
         minSdk = 30 // MediaStore trash/favorite APIs
         targetSdk = 36
-        versionCode = 8
-        versionName = "2.4.2"
+        versionCode = 9
+        versionName = "2.4.3"
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") } // phones; VLC adds ~23 MB for each
     }
     packaging { jniLibs.useLegacyPackaging = true } // compress VLC's libraries: halves the download

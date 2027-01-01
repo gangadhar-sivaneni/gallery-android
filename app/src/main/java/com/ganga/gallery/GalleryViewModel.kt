@@ -214,6 +214,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     var showCollections by mutableStateOf(prefs.getBoolean("collections", true)); private set
     var includeAppHidden by mutableStateOf(prefs.getBoolean("appHidden", false)); private set
     var autoplay by mutableStateOf(prefs.getBoolean("autoplay", true)); private set
+    var controlsSeconds by mutableStateOf(prefs.getInt("controlsSecs", 3)); private set // 0 = stay on screen
     var loopVideos by mutableStateOf(prefs.getBoolean("loop", false)); private set
     var resumeVideos by mutableStateOf(prefs.getBoolean("resume", true)); private set
     var maxBrightness by mutableStateOf(prefs.getBoolean("bright", false)); private set
@@ -493,6 +494,7 @@ class GalleryViewModel(app: Application) : AndroidViewModel(app) {
     fun changeCollections(v: Boolean) { showCollections = v; prefs.edit().putBoolean("collections", v).apply() }
     fun changeIncludeAppHidden(v: Boolean) { includeAppHidden = v; prefs.edit().putBoolean("appHidden", v).apply(); reload() }
     fun changeAutoplay(v: Boolean) { autoplay = v; prefs.edit().putBoolean("autoplay", v).apply() }
+    fun changeControlsSeconds(s: Int) { controlsSeconds = s; prefs.edit().putInt("controlsSecs", s).apply() }
     fun setLoop(v: Boolean) { loopVideos = v; prefs.edit().putBoolean("loop", v).apply() }
     fun changeResume(v: Boolean) { resumeVideos = v; prefs.edit().putBoolean("resume", v).apply(); if (!v) positions.edit().clear().apply() }
     fun changeBrightness(v: Boolean) { maxBrightness = v; prefs.edit().putBoolean("bright", v).apply() }

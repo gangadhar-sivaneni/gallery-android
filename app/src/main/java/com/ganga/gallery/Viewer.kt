@@ -16,6 +16,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.VectorConverter
+import androidx.compose.animation.core.animateDecay
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -43,6 +45,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.ui.input.pointer.positionChanged
@@ -423,9 +426,20 @@ private fun ZoomableImage(m: Media, current: Boolean, epoch: Int, onTap: () -> U
     // the layer scales round its centre, so to keep point [c] still while zooming by [k]: o' = (c - centre)(1 - k) + o·k
     fun zoomAt(c: Offset, k: Float, o: Offset) = zoomOffset(c, Offset(size.width / 2f, size.height / 2f), k, o)
     val scope = rememberCoroutineScope()
+    var moving by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) } // a glide or zoom under way; a new touch stops it
+    LaunchedEffect(current) { if (!current) moving?.cancel() }
+    val decay = androidx.compose.animation.rememberSplineBasedDecay<Offset>()
+    /** Lets go of a zoomed photo: it glides on and slows down like any scrolling list, up to its edges. */
+    fun fling(v: androidx.compose.ui.unit.Velocity) {
+        moving = scope.launch {
+            androidx.compose.animation.core.AnimationState(Offset.VectorConverter, offset, Offset(v.x, v.y))
+                .animateDecay(decay) { offset = clamp(value, scale) }
+        }
+    }
     fun animateTo(s1: Float, o1: Offset) {
         val s0 = scale; val o0 = offset
-        scope.launch {
+        moving?.cancel()
+        moving = scope.launch {
             androidx.compose.animation.core.animate(0f, 1f, animationSpec = androidx.compose.animation.core.tween(220)) { t, _ ->
                 scale = s0 + (s1 - s0) * t
                 offset = o0 + (o1 - o0) * t
@@ -452,9 +466,14 @@ private fun ZoomableImage(m: Media, current: Boolean, epoch: Int, onTap: () -> U
             }
             .pointerInput(Unit) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    moving?.cancel()
+                    val speed = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                    speed.addPointerInputChange(down)
                     do {
                         val e = awaitPointerEvent()
+                        // only a one-finger drag glides; a pinch stays where it was let go
+                        if (e.changes.size > 1) speed.resetTracking() else speed.addPointerInputChange(e.changes[0])
                         if (e.changes.size > 1 || scale > 1f) {
                             // zoom round the point between the fingers, then follow the fingers' movement
                             val next = (scale * e.calculateZoom()).coerceIn(1f, 8f)
@@ -466,6 +485,7 @@ private fun ZoomableImage(m: Media, current: Boolean, epoch: Int, onTap: () -> U
                             e.changes.forEach { if (it.positionChanged()) it.consume() }
                         }
                     } while (e.changes.any { it.pressed })
+                    if (scale > 1f) fling(speed.calculateVelocity())
                 }
             }
             .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
@@ -489,7 +509,9 @@ private fun VideoPage(
     var useVlc by remember(m.uri) { mutableStateOf(false) }
     var tooBig by remember(m.uri) { mutableStateOf(false) } // more than the phone's video chip can take, like 4K on many phones
     var failed by remember(m.uri) { mutableStateOf(false) }
-    if (failed) { CantOpen(m, "play") { onControls(!controls) }; return }
+    // the touch handlers below outlive recomposition, so they must ask for the current state, not the one they started with
+    val toggle by rememberUpdatedState { onControls(!controls) }
+    if (failed) { CantOpen(m, "play") { toggle() }; return }
     var startAt by remember(m.uri) {
         mutableLongStateOf(vm.videoPosition(m).also { if (it > 0) vm.toast("Resumed at ${duration(it)}") })
     }
@@ -647,11 +669,13 @@ private fun VideoPage(
             }
         }
     }
-    // controls hide by themselves a moment after playback starts
-    LaunchedEffect(controls, isPlaying) { if (controls && isPlaying && !locked) { delay(3500); onControls(false) } }
+    // controls hide by themselves a moment after playback starts, unless set to stay
+    LaunchedEffect(controls, isPlaying, vm.controlsSeconds) {
+        if (controls && isPlaying && !locked && vm.controlsSeconds > 0) { delay(vm.controlsSeconds * 1000L); onControls(false) }
+    }
     val taps = if (locked || vm.inPip) Modifier else Modifier.pointerInput(player) {
         detectTapGestures(
-            onTap = { onControls(!controls) },
+            onTap = { toggle() },
             // double-tap the left / right half to jump 10 s back / forward
             onDoubleTap = { p -> if (p.x < size.width / 2f) player.seekBack() else player.seekForward() },
         )
